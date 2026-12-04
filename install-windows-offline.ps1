@@ -694,12 +694,20 @@ if (Test-StepDone "config") {
     Write-Host "  Admin login : $adminEmail"
 }
 
-# Devices on the internet log in to the broker with their own credentials, like
-# install.sh does: the server renders passwd + acl into this folder from Postgres.
-# Air-gapped stays anonymous (devices are on the LAN), but the server still gets a
-# valid folder so rendering on enrollment doesn't log errors.
+# Every device logs in to the broker with its own credentials, in every mode:
+# the server renders passwd + acl into this folder from Postgres. An anonymous
+# listener on the LAN would let anyone on the network read every device's data
+# and publish commands (including wipe).
 $mqttAuthDir    = "C:\ProgramData\localdroid\mosquitto\auth"
-$mqttDeviceAuth = (-not $isAirGapped) -and $mqttExternalTls
+$mqttDeviceAuth = $true
+
+# The server itself connects anonymously over loopback. When devices use the
+# same port (air-gapped, or cloud without MQTT TLS) the server's listener moves
+# to its own loopback port, because one port can't be both anonymous and not.
+$mqttLocalPort = $mqttPort
+if ($mqttLocalPort -eq $mqttExternalPort) {
+    $mqttLocalPort = if ($mqttExternalPort -eq "1884") { "1885" } else { "1884" }
+}
 
 # ============================================================================
 # STEP 4: PostgreSQL Database Setup
@@ -821,14 +829,14 @@ DB_NAME=localdroid
 DB_SSLMODE=disable
 
 MQTT_HOST=localhost
-MQTT_PORT=$mqttPort
+MQTT_PORT=$mqttLocalPort
 MQTT_EXTERNAL_HOST=$mqttExternalHost
 MQTT_EXTERNAL_PORT=$mqttExternalPort
 MQTT_EXTERNAL_USE_TLS=$($mqttExternalTls.ToString().ToLower())
 # Per-device broker logins: the server writes passwd + acl here from Postgres, and
 # restarts this service so Mosquitto loads them (Windows has no SIGHUP reload).
 MQTT_AUTH_DIR=$mqttAuthDir
-MQTT_RELOAD_SERVICE=$(if ($mqttDeviceAuth) { 'mosquitto' } else { '' })
+MQTT_RELOAD_SERVICE=mosquitto
 
 JWT_SECRET=$jwtSecret
 JWT_EXPIRES_HOURS=24
@@ -1125,14 +1133,27 @@ if (Test-StepDone "mosquitto") {
 } else {
     $mqConfPath = "C:\Program Files\mosquitto\mosquitto.conf"
     if (Test-Path "C:\Program Files\mosquitto") {
-        # Air-gapped: one plain listener on the LAN, devices connect straight to it.
-        # Cloud: the plain listener is bound to loopback for the Go server only, and
-        # devices get a separate TLS listener. Binding 1883 to 127.0.0.1 matters -
-        # an internet-facing anonymous 1883 would let anyone publish device commands.
+        # The anonymous listener is bound to loopback for the Go server only.
+        # Devices get their own listener that requires each device's login:
+        # plain on the LAN (air-gapped), TLS on the internet (cloud). The
+        # "localdroid:device-auth" line tells the server this layout is in place.
         $listenerBlock = if ($isAirGapped -or -not $mqttExternalTls) {
             @"
-listener $mqttPort
+# localdroid:device-auth
+# Security settings apply per listener: the loopback stays anonymous for the
+# server while the device listener requires each device's own login.
+per_listener_settings true
+
+# Local listener: the LocalDroid server connects here over loopback only.
+listener $mqttLocalPort 127.0.0.1
 allow_anonymous true
+
+# Device listener: Android and Windows devices connect here with the
+# per-device credentials the server writes into $mqttAuthDir.
+listener $mqttExternalPort
+allow_anonymous false
+password_file $mqttAuthDir\passwd
+acl_file $mqttAuthDir\acl
 "@
         } else {
             @"
@@ -1141,7 +1162,7 @@ allow_anonymous true
 per_listener_settings true
 
 # Local listener: the LocalDroid server connects here over loopback only.
-listener $mqttPort 127.0.0.1
+listener $mqttLocalPort 127.0.0.1
 allow_anonymous true
 
 # Public TLS listener: Android and Windows devices connect here with the
@@ -1171,7 +1192,7 @@ acl_file $mqttAuthDir\acl
                         (Test-Path $mqttCertFile) -and (Test-Path $mqttKeyFile)
         if (-not $isAirGapped -and $mqttExternalTls -and -not $certsPresent) {
             $listenerBlock = @"
-listener $mqttPort 127.0.0.1
+listener $mqttLocalPort 127.0.0.1
 allow_anonymous true
 "@
             Write-Warn "Certificate not in place yet - wrote a loopback-only broker config."
@@ -1238,11 +1259,11 @@ log_type notice
 
         Set-StepComplete "mosquitto"
         if ($isAirGapped -or -not $mqttExternalTls) {
-            Write-Success "Mosquitto configured on port $mqttPort"
+            Write-Success "Mosquitto configured: $mqttExternalPort (devices, login required) + $mqttLocalPort (loopback, server)"
         } elseif ($certsPresent) {
-            Write-Success "Mosquitto configured: $mqttPort (loopback) + $mqttExternalPort (TLS, devices)"
+            Write-Success "Mosquitto configured: $mqttLocalPort (loopback) + $mqttExternalPort (TLS, devices)"
         } else {
-            Write-Success "Mosquitto configured: $mqttPort (loopback) - TLS listener pending certificate"
+            Write-Success "Mosquitto configured: $mqttLocalPort (loopback) - TLS listener pending certificate"
         }
     } else {
         # Deliberately NOT marked complete. Marking it done here means that
@@ -1546,7 +1567,7 @@ if ((Test-Path $EnvPath) -and ((Get-Content $EnvPath | Where-Object { $_ -match 
         $applyBody = $applyBody.
             Replace('__CERT__',      $mqttCertFile).
             Replace('__KEY__',       $mqttKeyFile).
-            Replace('__LOCALPORT__', $mqttPort).
+            Replace('__LOCALPORT__', $mqttLocalPort).
             Replace('__TLSPORT__',   $mqttExternalPort).
             Replace('__STAMP__',     $stampFile).
             Replace('__ENVPATH__',   $envPath)
